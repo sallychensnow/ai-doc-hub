@@ -118,10 +118,11 @@ SELECT AI_PARSE_DOCUMENT(
 - 返回包含 `content` 字段的 JSON 对象
 
 **应用中的实现** (`/api/parse`):
-1. 用户上传文件 → 服务端写入 `/tmp/`
-2. `PUT file:///tmp/xxx @STAGE/_parse_temp/` 上传到 stage
-3. `AI_PARSE_DOCUMENT(TO_FILE(@STAGE, path), {'mode': 'OCR'})` 解析
-4. 返回提取的文本内容
+1. 用户上传文件 → 服务端写入 `/tmp/`，文件名保留原名（清理特殊字符，支持中文）
+2. `PUT 'file:///tmp/xxx' @STAGE/_parse_temp/` 上传到 stage，存为 `_parse_temp/<id>_<原文件名>`
+3. `ALTER STAGE ... REFRESH` 同步 directory table（Snowsight 才能看到新文件）
+4. `AI_PARSE_DOCUMENT(TO_FILE(@STAGE, path), {'mode': 'OCR'})` 解析
+5. 返回提取的文本内容；前端把原文件和解析结果并排显示
 
 ### 3.2 AI_EXTRACT — 结构化字段提取
 
@@ -179,9 +180,12 @@ CREATE CORTEX SEARCH SERVICE AI_DOC_HUB.RAG_CORTEX.TEST
   ON CHUNK_TEXT
   ATTRIBUTES FILE_NAME, PAGE_NUMBER, CHUNK_ID
   WAREHOUSE = AI_DOC_WH
-  TARGET_LAG = '1 hour'
-  EMBEDDING_MODEL = 'arctic-embed-l-v2.0'
-  AS (SELECT * FROM AI_DOC_HUB.RAG_CORTEX.RAG_CHUNKS);
+  TARGET_LAG = '1 minute'
+  EMBEDDING_MODEL = 'snowflake-arctic-embed-l-v2.0'
+  AS (
+    SELECT CHUNK_TEXT, FILE_NAME, PAGE_NUMBER, CHUNK_ID, DOCUMENT_ID
+    FROM AI_DOC_HUB.RAG_CORTEX.RAG_CHUNKS
+  );
 ```
 
 **搜索调用**:
@@ -195,8 +199,8 @@ SELECT PARSE_JSON(
 ```
 
 **关键概念**:
-- **Embedding Model**: `arctic-embed-l-v2.0` — Snowflake 自研的文本向量化模型
-- **TARGET_LAG**: `1 hour` — 搜索索引每小时自动刷新一次
+- **Embedding Model**: `snowflake-arctic-embed-l-v2.0` — Snowflake 自研的多语言文本向量化模型（注意要写全名，写成 `arctic-embed-l-v2.0` 会报 invalid value）
+- **TARGET_LAG**: `1 minute` — 新保存的文档约 1 分钟后可被搜到（demo 友好；生产可调大以节省成本）
 - **语义搜索 vs 关键词搜索**: 搜"员工报销"也能匹配到"费用申请"、"expense report"
 - **返回相似度分数**: cosine similarity + text match scores
 
@@ -308,22 +312,27 @@ CREATE TABLE RAG_CHUNKS (
 ```sql
 CREATE CORTEX SEARCH SERVICE TEST
   ON CHUNK_TEXT                            -- 搜索的文本列
-  ATTRIBUTES FILE_NAME, PAGE_NUMBER, CHUNK_ID  -- 附带返回的属性列
+  ATTRIBUTES FILE_NAME, PAGE_NUMBER, CHUNK_ID  -- 可用于过滤的属性列
   WAREHOUSE = AI_DOC_WH
-  TARGET_LAG = '1 hour'                   -- 索引刷新频率
-  EMBEDDING_MODEL = 'arctic-embed-l-v2.0' -- Snowflake 向量化模型
-  AS (SELECT * FROM RAG_CHUNKS);          -- 数据源
+  TARGET_LAG = '1 minute'                 -- 索引刷新频率
+  EMBEDDING_MODEL = 'snowflake-arctic-embed-l-v2.0' -- Snowflake 向量化模型
+  AS (SELECT CHUNK_TEXT, FILE_NAME, PAGE_NUMBER, CHUNK_ID, DOCUMENT_ID
+      FROM RAG_CHUNKS);                   -- 数据源
 ```
 
 ### Internal Stage — 文件存储
 
 ```sql
-CREATE STAGE RAG_PDF_STAGE ENCRYPTION = (TYPE = 'SNOWFLAKE_SSE');
+CREATE STAGE RAG_PDF_STAGE
+  ENCRYPTION = (TYPE = 'SNOWFLAKE_SSE')   -- AI_PARSE_DOCUMENT / presigned URL 需要服务端加密
+  DIRECTORY = (ENABLE = TRUE);            -- directory table，Snowsight 文件浏览器靠它列文件
 ```
 
-- 原有文件存储为 `<FILE_HASH>.pdf`
-- App 上传的文件存储为 `_parse_temp/parse_<uuid>.<ext>`
+- 预加载的历史文件存储为 `<FILE_HASH>.pdf`
+- App 上传的文件存储为 `_parse_temp/<id>_<原文件名>.<ext>`（保留原名，方便在 Snowsight 中辨认）
+- `RAG_DOCUMENTS.STAGE_FILE_PATH` 记录文件在 stage 上的真实位置，下载和删除都以它为准
 - 通过 `GET_PRESIGNED_URL()` 生成临时下载链接
+- **注意**: directory table 默认不会自动刷新，`PUT`/`REMOVE` 之后要 `ALTER STAGE ... REFRESH`，否则 Snowsight 里看不到新文件（App 已自动处理）
 
 ---
 
@@ -350,7 +359,8 @@ CREATE STAGE RAG_PDF_STAGE ENCRYPTION = (TYPE = 'SNOWFLAKE_SSE');
 **功能**: 已索引文档的管理
 - 文档列表: 文件名、大小、页数、chunk 数、上传时间
 - **下载**: 通过 presigned URL 代理下载，保留原始文件名（含中文）
-- **删除**: 删除文档记录 + chunks + stage 文件，React Query 缓存自动刷新
+- **删除**: 删除文档记录 + chunks + stage 上的原文件（按 `STAGE_FILE_PATH` 定位），React Query 缓存自动刷新
+- **清理未保存文件**: "Clean up unsaved files" 按钮，先列出 Live Parse 解析过但从未保存、且超过 60 分钟的文件，确认后从 stage 删除
 
 ### 6.4 AI 提取 (AI Extract)
 
@@ -362,8 +372,9 @@ CREATE STAGE RAG_PDF_STAGE ENCRYPTION = (TYPE = 'SNOWFLAKE_SSE');
 ### 6.5 实时解析 (Live Parse)
 
 **功能**: 完整的 Parse → Extract → Save 管线
-- **上传**: 拖拽或点击上传（支持 PDF、图片、Word 等 12+ 格式）
+- **上传**: 拖拽或点击上传（支持 PDF、图片、Word 等 12+ 格式），选中后立即在本地预览原文件
 - **解析**: AI_PARSE_DOCUMENT (OCR) 提取文本
+- **原文对照**: 解析完成后左右并排显示 **原文件 ↔ OCR 结果**，直观检查识别准确度（图片直接显示，PDF 用浏览器内置查看器可翻页，TXT 显示文本；TIFF/DOCX/PPTX 浏览器无法原生渲染，显示文件图标）
 - **提取**: 自动检测文档类型 → 匹配 preset 字段 → AI_EXTRACT 提取
 - **保存**: 文本分块 → INSERT 到 RAG_DOCUMENTS + RAG_CHUNKS → Cortex Search 自动索引
 - **复制**: 一键复制解析内容
@@ -381,6 +392,7 @@ CREATE STAGE RAG_PDF_STAGE ENCRYPTION = (TYPE = 'SNOWFLAKE_SSE');
 | `/api/documents` | GET | — | 文档列表 + presigned URL |
 | `/api/download` | GET | — | 代理下载（保留原始文件名） |
 | `/api/delete` | DELETE | — | 删除文档 + chunks + stage 文件 |
+| `/api/cleanup` | GET / POST | — | GET 预览、POST 删除未保存的 `_parse_temp` 文件 |
 | `/api/overview` | GET | — | KPI 统计数据 |
 
 ---
@@ -425,26 +437,53 @@ CREATE STAGE RAG_PDF_STAGE ENCRYPTION = (TYPE = 'SNOWFLAKE_SSE');
 
 ## 9. 部署流程 / Deployment
 
-### 一键部署
+### 客户部署（4 步，约 10 分钟）
+
+代码仓库：https://github.com/sallychensnow/ai-doc-hub （完整步骤见 README）
 
 ```bash
-# 1. 安装 Snow CLI
-pip install snowflake-cli
+# 1. 克隆代码
+git clone https://github.com/sallychensnow/ai-doc-hub.git && cd ai-doc-hub
 
-# 2. 配置连接
-# ~/.snowflake/connections.toml
-[my-conn]
-account = "your-account"
-user = "your-user"
-password = "your-password"
-role = "ACCOUNTADMIN"
-warehouse = "MY_WH"
+# 2. 配置 CLI 连接 (~/.snowflake/connections.toml)
+[my-connection]
+account       = "<org>-<account>"
+user          = "<user>"
+authenticator = "externalbrowser"
+role          = "ACCOUNTADMIN"
+warehouse     = "AI_DOC_WH"
 
-# 3. 配置应用 (snowflake.yml)
-# 修改 database, schema, warehouse 等
+# 3. 创建 Snowflake 对象（幂等，可重复执行，不会删数据）
+snow sql -f setup.sql --connection my-connection
 
-# 4. 部署
-snow app deploy --connection "my-conn"
+# 4. 部署（先检查 snowflake.yml，用默认名字则无需修改）
+snow app deploy --connection my-connection
+```
+
+**`setup.sql` 创建的对象**:
+
+| 对象 | 用途 |
+|---|---|
+| `AI_DOC_WH` (XS, 60 秒自动挂起) | App 查询 + Cortex Search 刷新 |
+| `SNOWFLAKE_APPS` 数据库 | 存放 APPLICATION SERVICE（必须是普通库，个人 `USER$` 库无法分享） |
+| `AI_DOC_HUB.RAG_CORTEX` | 数据：stage、RAG_DOCUMENTS、RAG_CHUNKS、Cortex Search Service |
+
+**`snowflake.yml` 中客户可能要改的字段**（文件里标了 `[CHANGE IF NEEDED]`）:
+
+| 字段 | 默认值 | 什么时候改 |
+|---|---|---|
+| `identifier.name` | `AI_DOC_HUB` | 想换 App 名字，或部署第二份 |
+| `identifier.database` / `schema` | `SNOWFLAKE_APPS` / `PUBLIC` | App 放在别的库（须已存在、非 `USER$`） |
+| `query_warehouse` | `AI_DOC_WH` | 用已有 warehouse（部署角色需 USAGE） |
+| `code_workspace` | `SNOWFLAKE_APPS.PUBLIC.SNOWFLAKE_APPS` | 前两段始终与 identifier 保持一致 |
+
+> `snowflake.yml` 只决定 **App 部署在哪**。**数据放在哪**由 `lib/config.ts` 的 `DATA_SCHEMA` 和 `setup.sql` 决定，改数据库名要两处一起改。
+
+**分享给其他用户**（App 以 owner's rights 运行，查看者不需要数据权限）:
+```sql
+GRANT USAGE ON DATABASE SNOWFLAKE_APPS TO ROLE <ROLE>;
+GRANT USAGE ON SCHEMA SNOWFLAKE_APPS.PUBLIC TO ROLE <ROLE>;
+GRANT USAGE ON APPLICATION SERVICE SNOWFLAKE_APPS.PUBLIC.AI_DOC_HUB TO ROLE <ROLE>;
 ```
 
 ### 部署过程
@@ -462,7 +501,7 @@ snow app deploy
     └── 4. 输出: App ready at https://xxx.snowflake-app.cn
 ```
 
-- **构建时间**: ~2-3 分钟
+- **构建时间**: ~3-5 分钟；重新部署是原地升级，URL 不变
 - **无需 Docker**: Snowflake 自动管理容器
 - **自动 HTTPS**: 自动分配域名和 SSL 证书
 - **自动认证**: SPCS 容器内通过 OAuth token 连接 Snowflake，无需配置密码
@@ -478,7 +517,7 @@ snow app deploy
 | AI_EXTRACT | ✅ 可用 | 结构化字段提取 |
 | AI_PARSE_DOCUMENT (OCR) | ✅ 可用 | 文档 OCR 解析 |
 | Cortex Search (SEARCH_PREVIEW) | ✅ 可用 | 语义搜索 |
-| arctic-embed-l-v2.0 | ✅ 可用 | 文本向量化模型 |
+| snowflake-arctic-embed-l-v2.0 | ✅ 可用 | 文本向量化模型 |
 | AI_PARSE_DOCUMENT (LAYOUT) | ❌ 不可用 | 布局解析模式 |
 | CORTEX.COMPLETE (LLM) | ❌ 不可用 | LLM 文本生成 |
 | Snowflake App Runtime | ✅ 可用 | 应用部署和运行 |
@@ -487,19 +526,34 @@ snow app deploy
 
 ## 11. 关键实现细节 / Implementation Details
 
-### Presigned URL 与文件哈希
-
-文件上传到 stage 时并不以原始文件名存储，而是以内容哈希命名：
+### Stage 文件生命周期
 
 ```
 @RAG_PDF_STAGE/
-├── 046f07b3514b...pdf       ← 预加载文件 (FILE_HASH.pdf)
+├── 046f07b3514b...pdf                  ← 预加载历史文件 (FILE_HASH.pdf)
 └── _parse_temp/
-    ├── parse_a1b2c3d4.pdf   ← App 上传的文件
-    └── parse_e5f6g7h8.docx  ← App 上传的 Word
+    ├── a1b2c3d4_技术服务合同.pdf          ← App 上传（保留原名）
+    └── e5f6g7h8_inventory_report.pdf
 ```
 
-下载时需要通过 `STAGE_FILE_PATH` 找到实际路径：
+| 动作 | Stage 上发生什么 |
+|---|---|
+| Live Parse 解析 | `PUT` 到 `_parse_temp/<id>_<原名>` → `ALTER STAGE ... REFRESH` |
+| 点 Save | 文件保留，路径写入 `RAG_DOCUMENTS.STAGE_FILE_PATH` |
+| 解析但没 Save | 文件暂时保留；超过 60 分钟后可用 "Clean up unsaved files" 清理 |
+| 删除文档 | 按 `STAGE_FILE_PATH` 执行 `REMOVE`（历史文件回退到 `<FILE_HASH>.pdf`）→ `REFRESH` |
+
+清理时用 directory table 找"孤儿"文件：
+```sql
+SELECT d.RELATIVE_PATH
+FROM DIRECTORY(@RAG_PDF_STAGE) d
+WHERE STARTSWITH(d.RELATIVE_PATH, '_parse_temp/')
+  AND d.LAST_MODIFIED < DATEADD('minute', -60, CURRENT_TIMESTAMP())
+  AND NOT EXISTS (SELECT 1 FROM RAG_DOCUMENTS r
+                  WHERE REPLACE(r.STAGE_FILE_PATH, '@<DB>.<SCHEMA>.RAG_PDF_STAGE/', '') = d.RELATIVE_PATH);
+```
+
+下载时同样通过 `STAGE_FILE_PATH` 找到实际路径：
 ```sql
 GET_PRESIGNED_URL(
   @RAG_PDF_STAGE,
@@ -530,6 +584,21 @@ GET_PRESIGNED_URL(
 2. **输入验证**: 总长度 >200 字符、单字段 >30 字符、>15 个字段 → 提示错误
 3. **值检测**: 输入包含日期、金额、冒号+数字 → 提示"这是值不是字段名"
 4. **视觉反馈**: 超过阈值时输入框变红 + 红色提示文字
+
+### 原文件预览（纯前端）
+
+用户选择的文件已在浏览器内存中，用 `URL.createObjectURL(file)` 直接预览，**不需要再从 stage 下载**：
+- 图片 → `<img>`；PDF → `<iframe>`（浏览器内置查看器）；TXT → `file.text()`
+- 已在 SAR 上验证：平台 CSP 允许 `blob:` 图片和 iframe
+- 实现在 `components/file-preview.tsx`
+
+### 数据位置集中配置
+
+所有 SQL 里的 `<DB>.<SCHEMA>` 都来自 `lib/config.ts`：
+```typescript
+export const DATA_SCHEMA = "AI_DOC_HUB.RAG_CORTEX"
+```
+客户想换数据库名，只需改这一处 + `setup.sql`。
 
 ### React Query 缓存管理
 
@@ -568,11 +637,28 @@ queryClient.invalidateQueries({ queryKey: ["documents"] })
 
 ### 场景 4: 多格式文档处理
 
-展示 AI_PARSE_DOCUMENT 处理不同格式：
-- PDF (含表格) → 提取表格结构
-- PNG/JPG (扫描件/截图) → OCR 识别文字
+展示 AI_PARSE_DOCUMENT 处理不同格式（左右对照视图里可直接核对）：
+- PDF (含表格) → 提取表格内容
+- PNG/JPG (扫描件/照片) → OCR 识别文字
 - DOCX (Word 文档) → 提取文本内容
 - TXT (纯文本) → 直接读取
+
+### 场景 5: 原文对照看 OCR 边界（真实发票照片）
+
+上传一张带手写、盖章、倾斜的纸质发票照片，左右对照观察：
+
+| 内容 | 识别结果 |
+|---|---|
+| 印刷体（发票号、税号、日期、合计大小写） | ✅ 基本全对 |
+| 竖排手写备注、手写签名 | ✅ 内容读对，但插入位置乱 |
+| **被印章压住的金额** | ❌ 读成印章上的税号 |
+| 印章文字 | ⚠️ 混入邻近字段 |
+
+**讲解要点**:
+- 难点主要是**印章叠加**和**版面顺序**，而不是手写体本身
+- OCR 模式只输出纯文本、不保留版面；LAYOUT 模式在 China region 暂不可用
+- 清晰的扫描件准确率明显更高；手写/盖章场景更适合视觉大模型（`AI_COMPLETE` + 图片），但 China region 暂无 COMPLETE
+- 对照视图让客户清楚看到能力边界，适合管理预期
 
 ---
 
@@ -595,14 +681,18 @@ ai-doc-hub/
 │       ├── ingest/route.ts       # 文本分块 + 入库
 │       ├── documents/route.ts    # 文档列表
 │       ├── download/route.ts     # 代理下载
-│       ├── delete/route.ts       # 删除文档
+│       ├── delete/route.ts       # 删除文档（含 stage 文件）
+│       ├── cleanup/route.ts      # 清理未保存的 _parse_temp 文件
 │       └── overview/route.ts     # KPI 统计
 ├── components/                   # React 组件
 │   ├── app-header.tsx            # 导航栏
+│   ├── file-preview.tsx          # 原文件本地预览（图片/PDF/TXT）
 │   ├── query-provider.tsx        # React Query Provider
 │   ├── theme-provider.tsx        # 暗色模式支持
 │   └── ui/                       # shadcn/ui 组件
 ├── lib/                          # 工具库
+│   ├── config.ts                 # DATA_SCHEMA：数据所在库.schema
+│   ├── stage.ts                  # Stage 工具：安全路径、REMOVE、REFRESH
 │   ├── snowflake.ts              # Snowflake SDK 封装
 │   └── constants.ts              # 应用配置
 ├── samples/                      # 测试样本文件
@@ -613,8 +703,10 @@ ai-doc-hub/
 │   ├── sales_report_q3_2026.pdf  # 销售报告 (含表格)
 │   ├── expense_report_aug2026.pdf# 费用报告 (含表格)
 │   ├── inventory_report_sep2026.pdf # 库存报告 (含15行表格)
+│   ├── sales_report.jpg          # 销售报告图片 (OCR 测试)
 │   └── generate_pdfs.py          # PDF 生成脚本
-├── snowflake.yml                 # 部署配置
+├── setup.sql                     # 一次性创建所有 Snowflake 对象
+├── snowflake.yml                 # 部署目标配置（标注了可改字段）
 ├── app.yml                       # 构建/运行配置
 └── package.json                  # Node.js 依赖
 ```
@@ -638,7 +730,7 @@ ai-doc-hub/
 | 向量数据库 | Pinecone / Weaviate / Chroma | Cortex Search (内置) |
 | OCR 解析 | Tesseract / AWS Textract / 第三方 | AI_PARSE_DOCUMENT (内置) |
 | 信息提取 | LLM prompt engineering | AI_EXTRACT (内置) |
-| Embedding | OpenAI / Cohere API | arctic-embed-l-v2.0 (内置) |
+| Embedding | OpenAI / Cohere API | snowflake-arctic-embed-l-v2.0 (内置) |
 | 文件存储 | S3 / GCS | Internal Stage (内置) |
 | 应用部署 | AWS ECS / Vercel / K8s | App Runtime (内置) |
 | 组件数量 | 5-8 个独立服务 | **1 个 Snowflake 账号** |

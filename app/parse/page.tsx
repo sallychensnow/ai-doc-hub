@@ -1,6 +1,7 @@
 "use client"
 
 import { useState, useRef } from "react"
+import { FilePreview } from "@/components/file-preview"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
@@ -167,11 +168,45 @@ export default function ParsePage() {
     : ""
 
   return (
-    <main className="w-full max-w-5xl mx-auto py-8 px-4 animate-in">
+    <main className="w-full max-w-6xl mx-auto py-8 px-4 animate-in">
       <h1 className="text-xl font-bold mb-1">Live Document Parse</h1>
       <p className="text-xs text-muted-foreground mb-6">
         Upload a PDF, image, or text file — AI_PARSE_DOCUMENT (OCR) extracts the content, then optionally chain AI_EXTRACT
       </p>
+
+      {/* Side-by-side: original file vs. AI_PARSE_DOCUMENT output */}
+      {result && file && (
+        <Card className="glass-card mb-4">
+          <CardHeader className="pb-2">
+            <div className="flex items-center justify-between">
+              <CardTitle className="text-sm">Original vs. Parsed Content</CardTitle>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => { navigator.clipboard.writeText(contentText); setCopied(true); setTimeout(() => setCopied(false), 2000) }}
+                  className="text-[10px] px-2 py-0.5 rounded border border-border text-muted-foreground hover:text-foreground transition-colors"
+                >
+                  {copied ? "Copied!" : "Copy text"}
+                </button>
+                <Badge variant="secondary" className="text-[10px]">{contentText.length} chars</Badge>
+              </div>
+            </div>
+          </CardHeader>
+          <CardContent>
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+              <div>
+                <p className="text-[10px] uppercase tracking-wide text-muted-foreground mb-1">Original · {file.name}</p>
+                <FilePreview file={file} className="h-[520px]" />
+              </div>
+              <div>
+                <p className="text-[10px] uppercase tracking-wide text-muted-foreground mb-1">AI_PARSE_DOCUMENT (OCR)</p>
+                <pre className="h-[520px] text-xs leading-relaxed whitespace-pre-wrap overflow-y-auto bg-muted rounded-md p-3 font-mono">
+                  {contentText}
+                </pre>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         {/* Left: Upload + Parse */}
@@ -194,7 +229,7 @@ export default function ParsePage() {
             <input
               ref={fileRef}
               type="file"
-              accept=".pdf,.png,.jpg,.jpeg,.tif,.tiff,.txt"
+              accept=".pdf,.png,.jpg,.jpeg,.gif,.bmp,.webp,.tif,.tiff,.txt,.docx,.doc,.pptx"
               className="hidden"
               onChange={e => { const f = e.target.files?.[0]; if (f) handleFile(f) }}
             />
@@ -222,30 +257,10 @@ export default function ParsePage() {
 
           {error && <div className="rounded-md bg-destructive/10 text-destructive text-xs p-3">{error}</div>}
 
+          {/* Original file preview before parsing; after parsing it moves into the comparison view */}
+          {file && !result && <FilePreview file={file} className="h-[420px]" />}
+
           {/* Parse Result */}
-          {result && (
-            <Card className="glass-card">
-              <CardHeader className="pb-2">
-                <div className="flex items-center justify-between">
-                  <CardTitle className="text-sm">Parsed Content</CardTitle>
-                  <div className="flex items-center gap-2">
-                    <button
-                      onClick={() => { navigator.clipboard.writeText(contentText); setCopied(true); setTimeout(() => setCopied(false), 2000) }}
-                      className="text-[10px] px-2 py-0.5 rounded border border-border text-muted-foreground hover:text-foreground transition-colors"
-                    >
-                      {copied ? "Copied!" : "Copy"}
-                    </button>
-                    <Badge variant="secondary" className="text-[10px]">{contentText.length} chars</Badge>
-                  </div>
-                </div>
-              </CardHeader>
-              <CardContent>
-                <pre className="text-xs leading-relaxed whitespace-pre-wrap max-h-[400px] overflow-y-auto bg-muted rounded-md p-3 font-mono">
-                  {contentText}
-                </pre>
-              </CardContent>
-            </Card>
-          )}
 
           {/* Save to Snowflake */}
           {result && !saveResult && (
