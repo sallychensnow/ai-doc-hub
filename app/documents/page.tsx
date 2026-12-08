@@ -4,7 +4,6 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useState } from "react"
 import { Card, CardContent } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
-import { DATA_SCHEMA } from "@/lib/config"
 
 interface Doc {
   documentId: string
@@ -14,6 +13,47 @@ interface Doc {
   chunkCount: number
   createdAt: string
   downloadUrl: string | null
+  ownerRole: string
+  groupLabel: string
+  uploadedBy: string | null
+  extractionCount: number
+}
+
+interface Extraction {
+  extractionId: string
+  fields: string[]
+  result: Record<string, unknown>
+  createdBy: string
+  createdAt: string
+}
+
+/** Saved AI_EXTRACT results of one document (shared within its group). */
+function Extractions({ documentId }: { documentId: string }) {
+  const q = useQuery<Extraction[]>({
+    queryKey: ["extractions", documentId],
+    queryFn: () => fetch(`/api/extractions?documentId=${encodeURIComponent(documentId)}`).then(r => r.json()),
+  })
+  if (q.isLoading) return <p className="text-[10px] text-muted-foreground">Loading extractions...</p>
+  if (!Array.isArray(q.data) || q.data.length === 0) return <p className="text-[10px] text-muted-foreground">No saved extractions.</p>
+  return (
+    <div className="space-y-2">
+      {q.data.map(x => (
+        <div key={x.extractionId} className="rounded border border-border p-2">
+          <p className="text-[10px] text-muted-foreground mb-1">{x.createdBy} · {String(x.createdAt ?? "").slice(0, 16)}</p>
+          <table className="w-full text-[10px]">
+            <tbody>
+              {Object.entries(x.result ?? {}).map(([k, v]) => (
+                <tr key={k}>
+                  <td className="pr-2 font-mono text-primary align-top">{k}</td>
+                  <td>{typeof v === "object" ? JSON.stringify(v) : String(v ?? "")}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ))}
+    </div>
+  )
 }
 
 function formatBytes(bytes: number) {
@@ -27,6 +67,7 @@ export default function DocumentsPage() {
   const docs = useQuery({ queryKey: ["documents"], queryFn: () => fetch("/api/documents").then(r => r.json()) })
   const [deleting, setDeleting] = useState<string | null>(null)
   const [cleaning, setCleaning] = useState(false)
+  const [openExtractions, setOpenExtractions] = useState<string | null>(null)
 
   async function handleCleanup() {
     setCleaning(true)
@@ -71,7 +112,7 @@ export default function DocumentsPage() {
       <div className="flex items-start justify-between gap-4 mb-6">
         <div>
           <h1 className="text-xl font-bold mb-1">Document Library</h1>
-          <p className="text-xs text-muted-foreground">All indexed documents in {DATA_SCHEMA}</p>
+          <p className="text-xs text-muted-foreground">Documents shared with your groups</p>
         </div>
         <button
           onClick={handleCleanup}
@@ -94,7 +135,16 @@ export default function DocumentsPage() {
                 <Badge variant="secondary" className="text-[10px]">{d.totalPages} pages</Badge>
                 <Badge variant="secondary" className="text-[10px]">{d.chunkCount} chunks</Badge>
                 <Badge variant="secondary" className="text-[10px]">{formatBytes(d.fileSize)}</Badge>
+                <Badge className="text-[10px]" title={d.ownerRole}>Group: {d.groupLabel}</Badge>
               </div>
+              {d.uploadedBy && <p className="text-[10px] text-muted-foreground mb-1">Uploaded by {d.uploadedBy}</p>}
+              <button
+                onClick={() => setOpenExtractions(openExtractions === d.documentId ? null : d.documentId)}
+                className="text-[10px] text-primary hover:underline mb-2"
+              >
+                {openExtractions === d.documentId ? "Hide" : "Show"} extraction results ({d.extractionCount})
+              </button>
+              {openExtractions === d.documentId && <div className="mb-2"><Extractions documentId={d.documentId} /></div>}
               <div className="flex justify-between items-center">
                 <span className="text-[10px] text-muted-foreground">Uploaded: {d.createdAt?.slice(0, 10)}</span>
                 <div className="flex items-center gap-2">

@@ -162,6 +162,87 @@ DROP DATABASE IF EXISTS AI_DOC_HUB;        -- deletes all documents and the stag
 DROP WAREHOUSE IF EXISTS AI_DOC_WH;
 ```
 
+## Group (role) based sharing
+
+This edition shares documents, chunks and saved AI_EXTRACT results by **group** instead of
+showing everything to everyone. A group is a Snowflake role; a user sees a group's data when
+that role is active in their session (primary or secondary role, granted directly or inherited).
+One user can belong to several groups.
+
+### How it works
+
+| Operation | Rights used | Group enforcement |
+|---|---|---|
+| List documents, overview, list extractions | caller's rights | views `*_V` with row access policy `IS_ROLE_IN_SESSION(OWNER_ROLE)` |
+| Membership check (`/api/groups`) | caller's rights | `IS_ROLE_IN_SESSION(<group role>)` for each row of `APP_GROUPS` |
+| Parse (PUT), save (INSERT), delete, save extraction | owner's rights | only after the membership check; rows get `OWNER_ROLE` of the chosen group |
+| Download | owner's rights for the presigned URL | only for documents visible through the caller's view |
+| Cortex Search | owner's rights | `filter` on attribute `OWNER_ROLE` = caller's groups |
+
+End users get no privileges on the base tables, the stage or the search service; they can only
+SELECT the filtered views. Uploaded files are stored under `_parse_temp/<OWNER_ROLE>/`.
+
+Why not caller's rights everywhere: `SNOWFLAKE.CORTEX.SEARCH_PREVIEW` is not available under
+caller's rights, Cortex Search does not apply row access policies, and a search service cannot be
+built on a table that has an `IS_ROLE_IN_SESSION` row access policy. So the policy is on views
+and search is filtered by attribute.
+
+### Setup
+
+1. Run `setup.sql` as ACCOUNTADMIN. It creates the owner role `AI_DOC_HUB_OWNER_ROLE`, the base
+   role `AI_DOC_HUB_USER`, the tables, views, row access policy, search service `DOC_SEARCH`, and
+   the caller grants.
+2. For each group, create a DOC role, grant it to the group's existing roles, and register it
+   (template in section 9 of `setup.sql`):
+
+   ```sql
+   CREATE ROLE IF NOT EXISTS TEAM_A_DOC_ROLE;
+   GRANT ROLE AI_DOC_HUB_USER TO ROLE TEAM_A_DOC_ROLE;
+   GRANT ROLE TEAM_A_DOC_ROLE TO ROLE TEAM_A_DEV_ROLE;
+   GRANT ROLE TEAM_A_DOC_ROLE TO ROLE TEAM_A_USER_ROLE;
+   INSERT INTO AI_DOC_HUB.RAG_CORTEX.APP_GROUPS VALUES ('TEAM_A_DOC_ROLE', 'TEAM_A');
+   ```
+3. Deploy with the owner role (not ACCOUNTADMIN):
+   `snow app deploy --role AI_DOC_HUB_OWNER_ROLE`
+4. `GRANT USAGE ON APPLICATION SERVICE SNOWFLAKE_APPS.PUBLIC.AI_DOC_HUB TO ROLE AI_DOC_HUB_USER;`
+
+Users should keep `DEFAULT_SECONDARY_ROLES = ('ALL')` (the Snowflake default) so that all of their
+group roles are active, not only the default role.
+
+### Notes and limits
+
+- Existing data from the original edition has no `OWNER_ROLE`; migrate it into a group before use.
+- The same file may be saved once per group (document id = md5(OWNER_ROLE + content)).
+- "Clean up unsaved files" only touches the caller's groups' folders.
+- Stage deletes use `REMOVE '<folder>/' PATTERN = '<exact name>'`, so only that one file is removed (a plain REMOVE path is a prefix match).
+- AI_EXTRACT field names must match `[A-Za-z0-9_- 中文]`, 1-50 chars, max 30 fields (they are embedded as SQL literals).
+- Uploads are capped at 50 MB (the file is buffered in container memory).
+- In local dev / Workspaces preview there is no caller identity, so the membership check finds no
+  groups and all group operations are refused (fail closed).
+- Live Parse saves the document automatically right after parsing; "Retry save" appears only if
+  saving failed. An AI_EXTRACT run afterwards is saved with "Save current AI_EXTRACT result".
+
+## Batch ingest (stage folder + daily task)
+
+For many files, drop them on the stage and let a task parse and save them. `batch_ingest.sql`
+creates the procedure `AI_DOC_HUB.RAG_CORTEX.BATCH_INGEST_STAGE_FILES` and the task
+`BATCH_INGEST_DAILY` (02:00 Asia/Shanghai).
+
+1. `USE ROLE ACCOUNTADMIN; GRANT EXECUTE TASK ON ACCOUNT TO ROLE AI_DOC_HUB_OWNER_ROLE;`
+2. Run `batch_ingest.sql` as `AI_DOC_HUB_OWNER_ROLE`.
+3. Upload files to `@AI_DOC_HUB.RAG_CORTEX.RAG_PDF_STAGE/_batch/<GROUP DOC ROLE>/`, e.g.
+   `PUT file:///data/*.pdf @AI_DOC_HUB.RAG_CORTEX.RAG_PDF_STAGE/_batch/TEAM_A_DOC_ROLE/ AUTO_COMPRESS=FALSE;`
+4. Wait for the task, or run it now: `EXECUTE TASK AI_DOC_HUB.RAG_CORTEX.BATCH_INGEST_DAILY;`
+
+- The folder name is the group: it must be an `OWNER_ROLE` in `APP_GROUPS`; other folders, sub-folders,
+  unsupported types and files over 50 MB are skipped and listed in the result.
+- Chunking, `DOCUMENT_ID` and `FILE_HASH` are the same as the app, so the same content is saved once per group.
+- Files already saved are skipped, so the task can run every day; up to 200 files per run (procedure argument).
+- Saved rows have `SOURCE = 'batch_task'` and `UPLOADED_BY = 'BATCH_TASK'`, and can be downloaded,
+  searched and deleted in the app like any other document.
+- Dry run: `CALL AI_DOC_HUB.RAG_CORTEX.BATCH_INGEST_STAGE_FILES(200, TRUE);`
+- Results: `TASK_HISTORY(TASK_NAME => 'BATCH_INGEST_DAILY')`, or `CALL` the procedure to get the JSON summary.
+
 ## Project Structure
 
 ```
