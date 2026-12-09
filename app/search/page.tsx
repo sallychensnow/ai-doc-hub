@@ -12,6 +12,8 @@ interface SearchResult {
   fileName: string
   pageNumber: number
   chunkId: string
+  ownerRole: string
+  groupLabel: string
   scores: { cosine_similarity: number; text_match: number }
 }
 
@@ -39,7 +41,7 @@ function SearchContent() {
   return (
     <main className="w-full max-w-4xl mx-auto py-8 px-4 animate-in">
       <h1 className="text-xl font-bold mb-1">Semantic Search</h1>
-      <p className="text-xs text-muted-foreground mb-4">Cortex Search across {2981} indexed document chunks</p>
+      <p className="text-xs text-muted-foreground mb-4">Cortex Search across documents shared with your groups</p>
 
       <form onSubmit={handleSearch} className="flex gap-2 mb-6">
         <input
@@ -70,6 +72,7 @@ function SearchContent() {
               <div className="flex items-start justify-between gap-3 mb-2">
                 <div className="flex items-center gap-2">
                   <Badge variant="secondary" className="text-[10px]">{r.fileName}</Badge>
+                  <Badge className="text-[10px]" title={r.ownerRole}>{r.groupLabel}</Badge>
                   {r.pageNumber != null && <span className="text-[10px] text-muted-foreground">p.{r.pageNumber}</span>}
                 </div>
                 <div className="flex gap-1">

@@ -1,26 +1,30 @@
 import { querySnowflake } from "@/lib/snowflake"
-import { DATA_SCHEMA } from "@/lib/config"
+import { CHUNKS_VIEW, DOCS_VIEW, EXTRACTIONS_VIEW, APP_WAREHOUSE } from "@/lib/config"
+import { getCallerContext } from "@/lib/groups"
 
 export const dynamic = "force-dynamic"
 
+/**
+ * Documents of the caller's groups. Runs with caller's rights against the views, so the
+ * row access policy IS_ROLE_IN_SESSION(OWNER_ROLE) filters the rows in Snowflake.
+ * Files are downloaded through /api/download, which re-checks visibility.
+ */
 export async function GET() {
   try {
-    const rows = await querySnowflake(`
-      SELECT d.DOCUMENT_ID, d.FILE_NAME, d.FILE_SIZE, d.TOTAL_PAGES, d.SOURCE, d.CREATED_AT,
-             COUNT(c.CHUNK_ID) AS chunk_count,
-             GET_PRESIGNED_URL(
-               @${DATA_SCHEMA}.RAG_PDF_STAGE,
-               COALESCE(
-                 REPLACE(d.STAGE_FILE_PATH, '@${DATA_SCHEMA}.RAG_PDF_STAGE/', ''),
-                 d.FILE_HASH || '.pdf'
-               ),
-               3600
-             ) AS download_url
-      FROM ${DATA_SCHEMA}.RAG_DOCUMENTS d
-      LEFT JOIN ${DATA_SCHEMA}.RAG_CHUNKS c ON d.DOCUMENT_ID = c.DOCUMENT_ID
-      GROUP BY d.DOCUMENT_ID, d.FILE_NAME, d.FILE_HASH, d.FILE_SIZE, d.TOTAL_PAGES, d.SOURCE, d.CREATED_AT, d.STAGE_FILE_PATH
-      ORDER BY d.CREATED_AT DESC
-    `)
+    const [rows, ctx] = await Promise.all([
+      querySnowflake(
+        `SELECT d.DOCUMENT_ID, d.FILE_NAME, d.FILE_SIZE, d.TOTAL_PAGES, d.SOURCE, d.CREATED_AT,
+                d.OWNER_ROLE, d.UPLOADED_BY, d.STAGE_FILE_PATH,
+                (SELECT COUNT(*) FROM ${CHUNKS_VIEW} c WHERE c.DOCUMENT_ID = d.DOCUMENT_ID) AS CHUNK_COUNT,
+                (SELECT COUNT(*) FROM ${EXTRACTIONS_VIEW} x WHERE x.DOCUMENT_ID = d.DOCUMENT_ID) AS EXTRACTION_COUNT
+           FROM ${DOCS_VIEW} d
+          ORDER BY d.CREATED_AT DESC`,
+        { callersRights: true, warehouse: APP_WAREHOUSE },
+      ),
+      getCallerContext(),
+    ])
+
+    const labels = new Map(ctx.groups.map(g => [g.role, g.label]))
 
     function toIso(val: unknown): string | null {
       if (!val) return null
@@ -36,7 +40,11 @@ export async function GET() {
       source: r.SOURCE,
       createdAt: toIso(r.CREATED_AT),
       chunkCount: Number(r.CHUNK_COUNT ?? 0),
-      downloadUrl: r.DOWNLOAD_URL ?? null,
+      extractionCount: Number(r.EXTRACTION_COUNT ?? 0),
+      ownerRole: r.OWNER_ROLE,
+      groupLabel: labels.get(String(r.OWNER_ROLE)) ?? r.OWNER_ROLE,
+      uploadedBy: r.UPLOADED_BY ?? null,
+      downloadUrl: r.STAGE_FILE_PATH ? `/api/download?id=${encodeURIComponent(String(r.DOCUMENT_ID))}` : null,
     })))
   } catch (e) {
     return Response.json({ error: e instanceof Error ? e.message : "Failed to fetch documents" }, { status: 500 })

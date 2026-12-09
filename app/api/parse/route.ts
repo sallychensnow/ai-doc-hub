@@ -2,7 +2,8 @@ import { querySnowflake } from "@/lib/snowflake"
 import fs from "fs"
 import path from "path"
 import crypto from "crypto"
-import { STAGE, TEMP_PREFIX, refreshStage, sanitizeFileName } from "@/lib/stage"
+import { STAGE, groupTempPrefix, refreshStage, sanitizeFileName } from "@/lib/stage"
+import { assertInGroup, errorResponse } from "@/lib/groups"
 
 export const dynamic = "force-dynamic"
 
@@ -18,6 +19,16 @@ export async function POST(req: Request) {
     if (!file || file.size === 0) {
       return Response.json({ error: "No file uploaded" }, { status: 400 })
     }
+    // App-side cap (the file is buffered in container memory), not a Snowflake limit.
+    const MAX_BYTES = 50 * 1024 * 1024
+    if (file.size > MAX_BYTES) {
+      return Response.json({ error: "File too large (max 50 MB)" }, { status: 413 })
+    }
+
+    // The target group is chosen before parsing so the file lands in that group's area
+    // of the stage; parsing is refused for groups the caller does not hold.
+    const ownerRole = String(formData.get("ownerRole") ?? "")
+    await assertInGroup(ownerRole)
 
     const ext = path.extname(file.name).toLowerCase()
     const allowed = [".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".txt", ".docx", ".doc", ".pptx", ".gif", ".bmp", ".webp"]
@@ -34,10 +45,11 @@ export async function POST(req: Request) {
     const buf = Buffer.from(await file.arrayBuffer())
     fs.writeFileSync(tmpPath, buf)
 
-    // PUT to stage
-    stageFile = `${TEMP_PREFIX}/${safeName}`
+    // PUT to stage under _parse_temp/<OWNER_ROLE>/
+    const prefix = groupTempPrefix(ownerRole)
+    stageFile = `${prefix}/${safeName}`
     await querySnowflake(
-      `PUT 'file://${tmpPath}' ${STAGE}/${TEMP_PREFIX}/ AUTO_COMPRESS=FALSE OVERWRITE=TRUE`,
+      `PUT 'file://${tmpPath}' ${STAGE}/${prefix}/ AUTO_COMPRESS=FALSE OVERWRITE=TRUE`,
     )
     await refreshStage()
 
@@ -58,12 +70,10 @@ export async function POST(req: Request) {
       content: parsed?.content ?? parsed,
       pages: parsed?.pages,
       stageFile,
+      ownerRole,
     })
   } catch (e) {
-    return Response.json(
-      { error: e instanceof Error ? e.message : "Parse failed" },
-      { status: 500 },
-    )
+    return errorResponse(e, "Parse failed")
   } finally {
     // Cleanup local tmp files only; stage file is kept for Save, unsaved ones are
     // removed later by /api/cleanup

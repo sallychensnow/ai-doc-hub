@@ -1,6 +1,8 @@
 import { querySnowflake } from "@/lib/snowflake"
 import crypto from "crypto"
-import { DATA_SCHEMA } from "@/lib/config"
+import { CHUNKS_TABLE, DOCS_TABLE } from "@/lib/config"
+import { assertInGroup, errorResponse } from "@/lib/groups"
+import { STAGE, isGroupStageFile } from "@/lib/stage"
 
 export const dynamic = "force-dynamic"
 
@@ -36,65 +38,67 @@ function chunkText(text: string): string[] {
 export async function POST(req: Request) {
   try {
     const body = await req.json()
-    const { fileName, fileSize, content, stageFile } = body as {
+    const { fileName, fileSize, content, stageFile, ownerRole } = body as {
       fileName: string
       fileSize: number
       content: string
       stageFile?: string
+      ownerRole: string
     }
 
     if (!fileName || !content) {
       return Response.json({ error: "fileName and content are required" }, { status: 400 })
     }
 
-    const fileHash = crypto.createHash("md5").update(content).digest("hex")
-    const docId = `doc_${fileHash}`
+    // The caller must hold the target group role (checked with caller's rights).
+    const ctx = await assertInGroup(ownerRole)
 
-    // Check if document already exists
+    // A saved document may only point at a file in that group's stage folder.
+    if (stageFile && !isGroupStageFile(stageFile, ownerRole)) {
+      return Response.json({ error: "stageFile is not in the group's upload folder" }, { status: 400 })
+    }
+
+    // Content hash stays per file; the id is per group so each group keeps its own copy.
+    const fileHash = crypto.createHash("md5").update(content).digest("hex")
+    const docId = `doc_${crypto.createHash("md5").update(`${ownerRole}\n${content}`).digest("hex")}`
+
+    // Writes below run with owner's rights against the base tables.
     const existing = await querySnowflake(
-      `SELECT DOCUMENT_ID FROM ${DATA_SCHEMA}.RAG_DOCUMENTS WHERE DOCUMENT_ID = ?`,
+      `SELECT DOCUMENT_ID FROM ${DOCS_TABLE} WHERE DOCUMENT_ID = ?`,
       { binds: [docId] },
     )
     if (existing.length > 0) {
-      return Response.json({ error: "Document already exists", documentId: docId }, { status: 409 })
+      return Response.json({ error: "Document already exists in this group", documentId: docId }, { status: 409 })
     }
 
-    // Chunk the content
     const chunks = chunkText(content)
-
-    // Insert document record
-    const stagePath = stageFile
-      ? `@${DATA_SCHEMA}.RAG_PDF_STAGE/${stageFile}`
-      : null
+    const stagePath = stageFile ? `${STAGE}/${stageFile}` : null
 
     await querySnowflake(
-      `INSERT INTO ${DATA_SCHEMA}.RAG_DOCUMENTS
-        (DOCUMENT_ID, FILE_NAME, FILE_HASH, FILE_SIZE, TOTAL_PAGES, SOURCE, STAGE_FILE_PATH)
-       VALUES (?, ?, ?, ?, ?, 'app_upload', ?)`,
-      { binds: [docId, fileName, fileHash, fileSize, chunks.length, stagePath] },
+      `INSERT INTO ${DOCS_TABLE}
+        (DOCUMENT_ID, FILE_NAME, FILE_HASH, FILE_SIZE, TOTAL_PAGES, SOURCE, STAGE_FILE_PATH, OWNER_ROLE, UPLOADED_BY)
+       VALUES (?, ?, ?, ?, ?, 'app_upload', ?, ?, ?)`,
+      { binds: [docId, fileName, fileHash, fileSize, chunks.length, stagePath, ownerRole, ctx.user] },
     )
 
-    // Insert chunks in batches
     for (let i = 0; i < chunks.length; i++) {
       const chunkId = `${docId}_chunk_${String(i).padStart(4, "0")}`
       await querySnowflake(
-        `INSERT INTO ${DATA_SCHEMA}.RAG_CHUNKS
-          (CHUNK_ID, DOCUMENT_ID, FILE_NAME, CHUNK_INDEX, PAGE_NUMBER, CHUNK_TEXT, CHUNK_LENGTH)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        { binds: [chunkId, docId, fileName, i, 1, chunks[i], chunks[i].length] },
+        `INSERT INTO ${CHUNKS_TABLE}
+          (CHUNK_ID, DOCUMENT_ID, FILE_NAME, CHUNK_INDEX, PAGE_NUMBER, CHUNK_TEXT, CHUNK_LENGTH, OWNER_ROLE)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        { binds: [chunkId, docId, fileName, i, 1, chunks[i], chunks[i].length, ownerRole] },
       )
     }
 
     return Response.json({
       documentId: docId,
       fileName,
+      ownerRole,
       chunksCreated: chunks.length,
       message: `Document saved. ${chunks.length} chunks indexed for Cortex Search.`,
     })
   } catch (e) {
-    return Response.json(
-      { error: e instanceof Error ? e.message : "Ingest failed" },
-      { status: 500 },
-    )
+    return errorResponse(e, "Ingest failed")
   }
 }

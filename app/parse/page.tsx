@@ -1,6 +1,7 @@
 "use client"
 
 import { useState, useRef } from "react"
+import { useQuery } from "@tanstack/react-query"
 import { FilePreview } from "@/components/file-preview"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
@@ -14,6 +15,15 @@ export default function ParsePage() {
   const [error, setError] = useState<string | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
 
+  // Group (role) the document is shared with. Only groups the caller holds are offered.
+  const groups = useQuery<{ user: string | null; groups: { role: string; label: string }[] }>({
+    queryKey: ["groups"],
+    queryFn: () => fetch("/api/groups").then(r => r.json()),
+  })
+  const [ownerRole, setOwnerRole] = useState("")
+  const groupList = groups.data?.groups ?? []
+  const selectedRole = ownerRole || (groupList.length === 1 ? groupList[0].role : "")
+
   // Save to Snowflake state
   const [saving, setSaving] = useState(false)
   const [saveResult, setSaveResult] = useState<{ documentId: string; chunksCreated: number; message: string } | null>(null)
@@ -25,6 +35,8 @@ export default function ParsePage() {
   const [extractResult, setExtractResult] = useState<Record<string, unknown> | null>(null)
   const [extracting, setExtracting] = useState(false)
   const [extractError, setExtractError] = useState<string | null>(null)
+  const [extractedFields, setExtractedFields] = useState<string[]>([])
+  const [extractionSaved, setExtractionSaved] = useState<string | null>(null)
 
   const PRESETS = [
     { label: "Invoice", keywords: ["invoice", "发票", "buyer", "seller", "卖方", "买方"], fields: "invoice_number, date, seller, buyer, total_amount, currency, payment_terms" },
@@ -58,10 +70,11 @@ export default function ParsePage() {
     setExtractError(null)
     setSaveResult(null)
     setSaveError(null)
+    setExtractionSaved(null)
   }
 
   async function handleParse() {
-    if (!file) return
+    if (!file || !selectedRole) return
     setParsing(true)
     setError(null)
     setResult(null)
@@ -69,6 +82,7 @@ export default function ParsePage() {
     try {
       const fd = new FormData()
       fd.append("file", file)
+      fd.append("ownerRole", selectedRole)
       const res = await fetch("/api/parse", { method: "POST", body: fd })
       const data = await res.json()
       if (data.error) {
@@ -77,6 +91,7 @@ export default function ParsePage() {
         setResult(data)
         const text = typeof data.content === "string" ? data.content : JSON.stringify(data.content)
         setExtractFields(detectPreset(text))
+        await handleSave(data)  // save right after parsing so users don't have to remember to
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Upload failed")
@@ -124,6 +139,8 @@ export default function ParsePage() {
         setExtractError(typeof data.error === "string" ? data.error : JSON.stringify(data.error))
       } else {
         setExtractResult(data.response ?? data)
+        setExtractedFields(fields)
+        setExtractionSaved(null)
       }
     } catch (e) {
       setExtractError(e instanceof Error ? e.message : "Extract failed")
@@ -132,8 +149,9 @@ export default function ParsePage() {
     }
   }
 
-  async function handleSave() {
-    if (!result?.content) return
+  async function handleSave(parsed = result) {
+    if (!parsed?.content) return
+    const text = typeof parsed.content === "string" ? parsed.content : JSON.stringify(parsed.content, null, 2)
     setSaving(true)
     setSaveError(null)
     setSaveResult(null)
@@ -142,10 +160,11 @@ export default function ParsePage() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          fileName: result.fileName,
-          fileSize: result.fileSize,
-          content: contentText,
-          stageFile: result.stageFile,
+          fileName: parsed.fileName,
+          fileSize: parsed.fileSize,
+          content: text,
+          stageFile: parsed.stageFile,
+          ownerRole: (parsed as { ownerRole?: string }).ownerRole ?? selectedRole,
         }),
       })
       const data = await res.json()
@@ -153,11 +172,29 @@ export default function ParsePage() {
         setSaveError(typeof data.error === "string" ? data.error : JSON.stringify(data.error))
       } else {
         setSaveResult(data)
+        if (extractResult) await saveExtraction(data.documentId)
       }
     } catch (e) {
       setSaveError(e instanceof Error ? e.message : "Save failed")
     } finally {
       setSaving(false)
+    }
+  }
+
+  // Persist the current AI_EXTRACT result so the whole group sees it with the document.
+  async function saveExtraction(documentId: string) {
+    if (!extractResult || !extractedFields.length) return
+    try {
+      const res = await fetch("/api/extractions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ documentId, fields: extractedFields, result: extractResult }),
+      })
+      const data = await res.json()
+      if (data.error) setExtractError(`Save extraction failed: ${data.error}`)
+      else setExtractionSaved(data.extractionId)
+    } catch (e) {
+      setExtractError(e instanceof Error ? e.message : "Save extraction failed")
     }
   }
 
@@ -246,7 +283,28 @@ export default function ParsePage() {
             )}
           </div>
 
-          <Button onClick={handleParse} disabled={!file || parsing} className="w-full">
+          {/* Group selector: who will be able to see this document and its results */}
+          <div className="space-y-1">
+            <label className="text-xs text-muted-foreground">Share with group</label>
+            <select
+              className="w-full rounded-md border border-border bg-background px-3 py-2 text-xs"
+              value={selectedRole}
+              onChange={e => setOwnerRole(e.target.value)}
+              disabled={parsing || !!result}
+            >
+              <option value="">{groups.isLoading ? "Loading groups..." : "Select a group"}</option>
+              {groupList.map(g => (
+                <option key={g.role} value={g.role}>{g.label} ({g.role})</option>
+              ))}
+            </select>
+            {!groups.isLoading && groupList.length === 0 && (
+              <p className="text-[10px] text-destructive">
+                You are not in any document group. Ask an administrator to grant you a group role.
+              </p>
+            )}
+          </div>
+
+          <Button onClick={handleParse} disabled={!file || !selectedRole || parsing} className="w-full">
             {parsing ? (
               <span className="flex items-center gap-2">
                 <span className="animate-spin h-4 w-4 border-2 border-primary-foreground border-t-transparent rounded-full" />
@@ -263,24 +321,31 @@ export default function ParsePage() {
           {/* Parse Result */}
 
           {/* Save to Snowflake */}
-          {result && !saveResult && (
+          {/* Saving happens automatically after parse; the button only appears as a retry after a failure */}
+          {saving && (
+            <div className="flex items-center gap-2 text-xs text-muted-foreground">
+              <span className="animate-spin h-4 w-4 border-2 border-foreground border-t-transparent rounded-full" />
+              Saving to Snowflake...
+            </div>
+          )}
+          {result && saveError && !saving && (
             <div className="space-y-2">
-              <Button onClick={handleSave} disabled={saving} variant="outline" className="w-full">
-                {saving ? (
-                  <span className="flex items-center gap-2">
-                    <span className="animate-spin h-4 w-4 border-2 border-foreground border-t-transparent rounded-full" />
-                    Saving to Snowflake...
-                  </span>
-                ) : "Save to Snowflake (RAG_DOCUMENTS + RAG_CHUNKS)"}
-              </Button>
-              {saveError && <div className="rounded-md bg-destructive/10 text-destructive text-xs p-3">{saveError}</div>}
+              <div className="rounded-md bg-destructive/10 text-destructive text-xs p-3">{saveError}</div>
+              <Button onClick={() => handleSave()} variant="outline" className="w-full">Retry save</Button>
             </div>
           )}
           {saveResult && (
             <div className="rounded-md bg-primary/10 text-primary text-xs p-3 space-y-1">
               <p className="font-semibold">{saveResult.message}</p>
               <p className="text-[10px] font-mono">Document ID: {saveResult.documentId}</p>
+              <p className="text-[10px]">Shared with group: {(saveResult as { ownerRole?: string }).ownerRole}</p>
               <p className="text-[10px]">Cortex Search will index new chunks on next refresh.</p>
+              {extractionSaved && <p className="text-[10px]">AI_EXTRACT result saved for the group.</p>}
+              {extractResult && !extractionSaved && (
+                <button onClick={() => saveExtraction(saveResult.documentId)} className="text-[10px] underline">
+                  Save current AI_EXTRACT result to this document
+                </button>
+              )}
             </div>
           )}
         </div>
